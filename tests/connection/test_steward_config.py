@@ -1,9 +1,12 @@
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
 from typing import Dict
+
+from filelock import FileLock
 
 from nsdeploy.connection.steward_config import StewardConfig
 from nsdeploy.deployment_plan import DeploymentPlan
@@ -93,6 +96,25 @@ class TestStewardConfig(unittest.TestCase):
         contents = manifest.read_text()
         self.assertIn("deneman_place_private_steward", contents)
         self.assertNotIn("harbor_guide_private_steward", contents)
+
+    def test_the_manifest_write_waits_for_the_lock(self) -> None:
+        """
+        Check that the manifest is not written while another writer holds the manifest lock.
+        """
+        root: Path = self.root.resolve() / "cailville"
+        (root / "harbor_guide").mkdir(parents=True)
+        (root / "harbor_guide" / "harbor_guide_private_steward.hocon").write_text("{}")
+        manifest: Path = root / StewardConfig.MANIFEST_NAME
+        held: FileLock = FileLock(root / StewardConfig.MANIFEST_LOCK_NAME)
+        writer: threading.Thread = threading.Thread(target=StewardConfig.write_private_steward_manifest, args=(root,))
+        with held:
+            writer.start()
+            writer.join(timeout=0.5)
+            self.assertTrue(writer.is_alive())
+            self.assertFalse(manifest.exists())
+        writer.join(timeout=10)
+        self.assertFalse(writer.is_alive())
+        self.assertIn('"harbor_guide/harbor_guide_private_steward.hocon": true', manifest.read_text())
 
 
 if __name__ == "__main__":

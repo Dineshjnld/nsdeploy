@@ -11,15 +11,10 @@ from typing import TextIO
 from typing import Tuple
 from typing import ValuesView
 
+from filelock import FileLock
+
 from nsdeploy.commerce.steward import add_to_private_network
 from nsdeploy.deployment_plan import DeploymentPlan
-
-# fcntl exists only on POSIX. It locks the shared steward manifest across concurrent deployments in
-# write_private_steward_manifest(); without it, as on Windows, the manifest is written unlocked.
-try:
-    import fcntl  # POSIX-only module
-except ImportError:  # pragma: no cover - Windows has no fcntl.
-    fcntl = None
 
 
 class StewardConfig:
@@ -32,6 +27,8 @@ class StewardConfig:
     """
 
     DEFAULT_PRIVATE_STEWARD_MAX_EXECUTION_SECONDS: int = 3600
+    MANIFEST_NAME: str = "manifest.hocon"
+    MANIFEST_LOCK_NAME: str = "manifest.hocon.lock"
 
     @staticmethod
     # pylint: disable-next=too-many-locals
@@ -205,9 +202,10 @@ The site URL is checked against the local deny policy; MCP is a legacy fallback.
         """
         Write a Neuro-SAN manifest for every generated private steward below the manifest directory.
 
-        Cailville launches several deployments concurrently, so the update is locked across processes. Manifest
-        entries are relative to the manifest directory, which keeps the generated studio registry portable and
-        readable.
+        Cailville launches several deployments concurrently, so the scan and the write are locked across processes
+        with the lock file `manifest.hocon.lock` beside the manifest. Without the lock, a deployment that scans before
+        another one adds its steward could write last and drop that steward. Manifest entries are relative to the
+        manifest directory, which keeps the generated studio registry portable and readable.
 
         :param manifest_dir: The directory that holds one bundle directory per site.
         :param active_networks: The names of the bundle directories to list, or None to list them all.
@@ -216,40 +214,47 @@ The site URL is checked against the local deny policy; MCP is a legacy fallback.
         """
         manifest_dir = manifest_dir.resolve()
         manifest_dir.mkdir(parents=True, exist_ok=True)
-        manifest_path: Path = manifest_dir / "manifest.hocon"
+        manifest_path: Path = manifest_dir / StewardConfig.MANIFEST_NAME
+        lock_path: Path = manifest_dir / StewardConfig.MANIFEST_LOCK_NAME
         active: Optional[Set[str]] = None
         if active_networks is not None:
             active = set(active_networks)
+        lock: FileLock = FileLock(lock_path)
+        content: str = ""
         handle: TextIO
         fd: int = -1
-        with manifest_path.open("a+", encoding="utf-8") as handle:
-            if fcntl:
-                fd = handle.fileno()
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            try:
-                steward_files: List[Path] = StewardConfig.find_steward_files(manifest_dir, active)
-                lines: List[str] = ["{"]
-                path: Path
-                # List each steward file relative to the manifest directory.
-                for path in steward_files:
-                    relative: Path = path.relative_to(manifest_dir)
-                    relative_text: str = relative.as_posix()
-                    quoted: str = json.dumps(relative_text)
-                    lines.append(f"  {quoted}: true,")
-                lines.append("}")
-                joined_lines: str = "\n".join(lines)
-                content: str = joined_lines + "\n"
-                handle.seek(0)
-                handle.truncate()
+        # The lock waits for a concurrent deployment to finish its own scan and write.
+        with lock:
+            content = StewardConfig.build_manifest_text(manifest_dir, active)
+            with manifest_path.open("w", encoding="utf-8") as handle:
                 handle.write(content)
                 handle.flush()
                 fd = handle.fileno()
                 os.fsync(fd)
-            finally:
-                if fcntl:
-                    fd = handle.fileno()
-                    fcntl.flock(fd, fcntl.LOCK_UN)
         return manifest_path
+
+    @staticmethod
+    def build_manifest_text(manifest_dir: Path, active: Optional[Set[str]]) -> str:
+        """
+        Build the text of the manifest from the steward files found below the manifest directory.
+
+        :param manifest_dir: The resolved directory that holds one bundle directory per site.
+        :param active: The names of the bundle directories to list, or None to list them all.
+        :return: The manifest text, a HOCON object with one entry per steward file.
+        :raises OSError: If the directory cannot be listed.
+        """
+        steward_files: List[Path] = StewardConfig.find_steward_files(manifest_dir, active)
+        lines: List[str] = ["{"]
+        path: Path
+        # List each steward file relative to the manifest directory.
+        for path in steward_files:
+            relative: Path = path.relative_to(manifest_dir)
+            relative_text: str = relative.as_posix()
+            quoted: str = json.dumps(relative_text)
+            lines.append(f"  {quoted}: true,")
+        lines.append("}")
+        joined_lines: str = "\n".join(lines)
+        return joined_lines + "\n"
 
     @staticmethod
     def find_steward_files(manifest_dir: Path, active: Optional[Set[str]]) -> List[Path]:
